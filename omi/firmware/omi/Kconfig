@@ -125,6 +125,32 @@ config OMI_AAD_FALSE_WAKE_RETRY_MIN
          off again; an entry with WAKE low, or detected voice, resets the
          streak so AAD stays on. Voice does not end a pause early."
 
+config OMI_LED_DOZE_PERIOD_S
+    int "Status LED flash period while the microphone sleeps (seconds)"
+    range 0 60
+    default 5
+    help
+        "While the T5838 is in hardware AAD sleep and the pendant is off the
+         charger, flash the status LED briefly once per period instead of
+         holding it on. 0 keeps the steady light."
+
+config OMI_ADV_FAST_WINDOW_S
+    int "Fast advertising time after boot or a disconnect (seconds)"
+    range 0 3600
+    default 60
+    help
+        "Advertise every 100-150 ms for this long, then every
+         OMI_ADV_SLOW_INTERVAL_MS until a phone connects. 0 always
+         advertises fast."
+
+config OMI_ADV_SLOW_INTERVAL_MS
+    int "Slow advertising interval (ms)"
+    range 150 10000
+    default 417
+    help
+        "Longer saves power while no phone is connected but makes finding and
+         reconnecting to the pendant slower."
+
 config OMI_WATCHDOG_TIMEOUT_MS
     int "Watchdog timeout (ms)"
     range 5000 300000

@@ -159,3 +159,7 @@ target_compile_options(opus_codec PRIVATE
     # The library has a ton of warnings around array writes
     -Wno-stringop-overread
 )
+
+# The encoder runs for every recorded frame: spend flash to sleep sooner.
+# A plain target option would lose to the application's later -Os.
+zephyr_library_compile_options(-O2)

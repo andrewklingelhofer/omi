@@ -74,15 +74,28 @@ static const struct gpio_dt_spec usr_btn = GPIO_DT_SPEC_GET_OR(DT_NODELABEL(usr_
 
 static atomic_t was_pressed = ATOMIC_INIT(0);
 static atomic_t button_initialized = ATOMIC_INIT(0);
+static atomic_t button_edge_armed = ATOMIC_INIT(0); /* idle: the next edge starts sampling */
 static struct omi_button_fsm button_gesture_fsm;
 
 // Using GPIO callback due to the lower priority of the input subsystem vs. storage.c's thread that prevents the
 // callback from working properly.
 #define BUTTON_CHECK_INTERVAL 40 // 0.04 seconds, 25 Hz
+/* With no gesture in progress the GPIO edge starts the sampling, so the 25 Hz
+ * poll only runs while the button is in use. The slow poll covers a lost edge. */
+#define BUTTON_IDLE_INTERVAL 1000
+#define BUTTON_DEBOUNCE_MS 10
 
 void check_button_level(struct k_work *work_item);
 
 K_WORK_DELAYABLE_DEFINE(button_work, check_button_level);
+
+/* Start sampling once per gesture; bounces must not add samples. */
+static void button_start_sampling(void)
+{
+    if (atomic_cas(&button_edge_armed, 1, 0)) {
+        k_work_reschedule(&button_work, K_MSEC(BUTTON_DEBOUNCE_MS));
+    }
+}
 
 #define DEFAULT_STATE 0
 #define SINGLE_TAP 1
@@ -294,6 +307,8 @@ void check_button_level(struct k_work *work_item)
 {
     ARG_UNUSED(work_item);
 
+    atomic_clear(&button_edge_armed);
+
     /* Sample live GPIO level directly rather than trusting an edge-only flag,
      * so a missed release interrupt can never trigger an accidental power-off. */
     bool pressed = (gpio_pin_get_dt(&usr_btn) == 1);
@@ -327,7 +342,17 @@ void check_button_level(struct k_work *work_item)
         break;
     }
 
-    k_work_reschedule(&button_work, K_MSEC(BUTTON_CHECK_INTERVAL));
+    if (button_gesture_fsm.state != OMI_BTN_IDLE) {
+        k_work_reschedule(&button_work, K_MSEC(BUTTON_CHECK_INTERVAL));
+        return;
+    }
+    /* Schedule the slow poll before arming, so an edge can only shorten it,
+     * then look again for a press that landed before the arm. */
+    k_work_reschedule(&button_work, K_MSEC(BUTTON_IDLE_INTERVAL));
+    atomic_set(&button_edge_armed, 1);
+    if (gpio_pin_get_dt(&usr_btn) == 1) {
+        button_start_sampling();
+    }
 }
 
 static ssize_t button_data_read_characteristic(struct bt_conn *conn,
@@ -350,6 +375,7 @@ static void button_gpio_callback(const struct device *dev, struct gpio_callback 
     ARG_UNUSED(pins);
     bool pressed = (gpio_pin_get_dt(&usr_btn) == 1);
     atomic_set(&was_pressed, pressed ? 1 : 0);
+    button_start_sampling();
     LOG_INF("Button %s (GPIO callback)", pressed ? "pressed" : "released");
 }
 

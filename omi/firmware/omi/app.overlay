@@ -38,3 +38,8 @@
         status = "okay";
     };
 };
+
+/* The console only transmits. Leaving the receiver on keeps the high-frequency
+ * clock running (nRF5340 datasheet: 645 uA for an idle UARTE receiver). */
+&uart0 { disable-rx; };
+&uart0_default { /delete-node/ group2; };
