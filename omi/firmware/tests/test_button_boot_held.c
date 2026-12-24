@@ -61,6 +61,7 @@ static unsigned power_off_requests;
 static unsigned work_reschedules;
 static unsigned notify_count;
 static uint8_t last_notify_code;
+static void (*during_shutdown)(void);
 
 bool is_off;
 
@@ -229,6 +230,9 @@ void transport_request_power_off(void)
 
 int transport_off(void)
 {
+    if (during_shutdown) {
+        during_shutdown();
+    }
     return 0;
 }
 
@@ -287,6 +291,11 @@ static void reset_env(int initial_pin, bool charging)
     atomic_clear(&button_initialized);
     atomic_clear(&was_pressed);
     atomic_clear(&waiting_frames);
+    atomic_clear(&button_edge_armed);
+    atomic_clear(&shutting_down);
+    atomic_clear(&critical_shutdown);
+    is_off = false;
+    during_shutdown = NULL;
     memset(taps, 0, sizeof(taps));
     current_button_state = IDLE;
     final_button_state[0] = 0;
@@ -503,9 +512,55 @@ static void test_edge_starts_sampling_and_idle_is_quiet(void)
     CHECK(test_conn.refs == 0);
 }
 
+static unsigned shutdown_edges;
+
+static void tap_during_shutdown(void)
+{
+    CHECK(atomic_get(&shutting_down) == 1);
+    CHECK(atomic_get(&button_edge_armed) == 1);
+    CHECK(!button_work.scheduled);
+    edge(z_stub_now_ms + 10, 1);
+    CHECK(!button_work.scheduled);
+    edge(z_stub_now_ms + 100, 0);
+    CHECK(!button_work.scheduled);
+    run_button_until(z_stub_now_ms + 2000);
+    CHECK(notify_count == 0);
+    shutdown_edges++;
+}
+
+/* A shutdown from the app or a critical battery finds the button idle and armed. */
+static void test_edge_during_shutdown_is_ignored(void (*turn_off)(void))
+{
+    reset_env(0, false);
+    CHECK(button_init() == 0);
+    activate_button_work();
+    run_button_until(1000);
+    CHECK(atomic_get(&button_edge_armed) == 1);
+
+    during_shutdown = tap_during_shutdown;
+    shutdown_edges = 0;
+    turn_off();
+    CHECK(shutdown_edges == 1);
+
+    /* System OFF was not entered: the next press must work again. */
+    CHECK(atomic_get(&shutting_down) == 0);
+    CHECK(!button_work.scheduled);
+    int64_t t = z_stub_now_ms;
+    edge(t + 100, 1);
+    CHECK(button_work.scheduled);
+    CHECK(button_work.due_ms == t + 100 + BUTTON_DEBOUNCE_MS);
+    edge(t + 200, 0);
+    run_button_until(t + 2000);
+    CHECK(notify_count == 1);
+    CHECK(last_notify_code == SINGLE_TAP);
+    CHECK(test_conn.refs == 0);
+}
+
 int main(void)
 {
     test_edge_starts_sampling_and_idle_is_quiet();
+    test_edge_during_shutdown_is_ignored(turnoff_all);
+    test_edge_during_shutdown_is_ignored(turnoff_critical);
     test_init_states_pressed_vs_released();
     test_jammed_boot_hold_then_release_and_gestures(false);
     test_jammed_boot_hold_then_release_and_gestures(true);

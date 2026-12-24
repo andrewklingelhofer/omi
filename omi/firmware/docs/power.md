@@ -33,6 +33,11 @@ silence.
 | Button | GPIO edge starts the 25 Hz sampling; one check a second when idle |
 | BLE audio thread | Wakes every 5 s when idle, 200 ms while a partial record waits |
 
+Each advertising restart (shortly after a disconnect, and at the switch to
+slow) has a gap of a few milliseconds in which a connecting phone can be
+dropped once; the retry recovers in about a second. When testing on hardware,
+watch for the host log line "No pending conn".
+
 ## Measuring
 
 Power the pendant from a power analyser (for example a Nordic PPK2 in source

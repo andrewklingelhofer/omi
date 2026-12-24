@@ -89,9 +89,17 @@ void check_button_level(struct k_work *work_item);
 
 K_WORK_DELAYABLE_DEFINE(button_work, check_button_level);
 
-/* Start sampling once per gesture; bounces must not add samples. */
+/* A BLE power-off thread can race the battery/button workqueue. Only one
+ * caller tears down services. */
+static atomic_t shutting_down;
+
+/* Start sampling once per gesture; bounces must not add samples. A press during
+ * shutdown is ignored but stays armed, in case the shutdown does not finish. */
 static void button_start_sampling(void)
 {
+    if (atomic_get(&shutting_down)) {
+        return;
+    }
     if (atomic_cas(&button_edge_armed, 1, 0)) {
         k_work_reschedule(&button_work, K_MSEC(BUTTON_DEBOUNCE_MS));
     }
@@ -471,9 +479,7 @@ FSM_STATE_T get_current_button_state()
     return current_button_state;
 }
 
-/* A BLE power-off thread can race the battery/button workqueue. Only one
- * caller tears down services. A critical request wins IMU rail ownership. */
-static atomic_t shutting_down;
+/* A critical request wins IMU rail ownership. */
 static atomic_t critical_shutdown;
 
 /* A power-off that fails this late cannot be rolled back: BLE (bt_disable),
