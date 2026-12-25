@@ -666,6 +666,13 @@ static uint8_t adv_name_retries;
 #define ADV_NAME_RETRY_LIMIT 5
 #define ADV_NAME_RETRY_MS 100
 
+/* Advertise fast right after boot or a disconnect, when a phone is likely
+ * nearby, then slow down: with no phone around, advertising otherwise never
+ * leaves the 100-150 ms interval. Only the system workqueue changes adv_slow
+ * once transport_start() has started advertising. */
+static bool adv_slow;
+#define ADV_SLOW_UNITS ((CONFIG_OMI_ADV_SLOW_INTERVAL_MS * 8) / 5) /* 0.625 ms */
+
 static int apply_advertising_name(bool start)
 {
     char snapshot[MAX_DEVICE_NAME_LEN];
@@ -687,7 +694,10 @@ static int apply_advertising_name(bool start)
 #endif
     int result;
     if (start) {
-        result = bt_le_adv_start(BT_LE_ADV_CONN, bt_ad, ARRAY_SIZE(bt_ad), scan_response, ARRAY_SIZE(scan_response));
+        const struct bt_le_adv_param *param =
+            adv_slow ? BT_LE_ADV_PARAM(BT_LE_ADV_OPT_CONNECTABLE, ADV_SLOW_UNITS, ADV_SLOW_UNITS, NULL)
+                     : BT_LE_ADV_CONN;
+        result = bt_le_adv_start(param, bt_ad, ARRAY_SIZE(bt_ad), scan_response, ARRAY_SIZE(scan_response));
     } else {
         result = bt_le_adv_update_data(bt_ad, ARRAY_SIZE(bt_ad), scan_response, ARRAY_SIZE(scan_response));
     }
@@ -756,6 +766,63 @@ static void advertising_name_disconnected(void)
          * bounded retry window if resume has not completed on the first run. */
         k_work_reschedule(&adv_name_update_work, K_MSEC(ADV_NAME_RETRY_MS));
     }
+}
+
+#define ADV_PROFILE_RESTART_MS 300
+#define ADV_PROFILE_RETRY_MS 500
+static struct k_work_delayable adv_profile_work;
+static atomic_t adv_profile_enabled = ATOMIC_INIT(0);
+
+/* Restart advertising at the interval adv_slow selects. Stopping also turns
+ * off the host's automatic resume, so after a stop this must keep retrying
+ * until a start succeeds or a phone holds the link; a disconnect then
+ * schedules it again. Giving up would leave the pendant undiscoverable. */
+static void adv_profile_work_handler(struct k_work *work)
+{
+    ARG_UNUSED(work);
+    if (!atomic_get(&adv_profile_enabled) || current_connection != NULL) {
+        return;
+    }
+    int err = bt_le_adv_stop();
+    if (!err) {
+        err = apply_advertising_name(true);
+    }
+    if (err) {
+        LOG_WRN("Advertising restart failed (err %d); retrying", err);
+        k_work_reschedule(&adv_profile_work, K_MSEC(ADV_PROFILE_RETRY_MS));
+        return;
+    }
+    if (!adv_slow) {
+        adv_slow = true;
+        k_work_reschedule(&adv_profile_work, K_SECONDS(CONFIG_OMI_ADV_FAST_WINDOW_S));
+    }
+}
+
+/* Advertising has just started fast in transport_start(). */
+static void adv_profile_start(void)
+{
+    if (CONFIG_OMI_ADV_FAST_WINDOW_S == 0) {
+        return;
+    }
+    atomic_set(&adv_profile_enabled, 1);
+    adv_slow = true;
+    k_work_reschedule(&adv_profile_work, K_SECONDS(CONFIG_OMI_ADV_FAST_WINDOW_S));
+}
+
+/* The host resumes with the last interval once this callback returns. Go back
+ * to fast shortly afterwards, so a phone that dropped out reconnects quickly. */
+static void adv_profile_disconnected(void)
+{
+    if (atomic_get(&adv_profile_enabled)) {
+        adv_slow = false;
+        k_work_reschedule(&adv_profile_work, K_MSEC(ADV_PROFILE_RESTART_MS));
+    }
+}
+
+static void adv_profile_stop(void)
+{
+    atomic_clear(&adv_profile_enabled);
+    (void) k_work_cancel_delayable(&adv_profile_work);
 }
 
 //
@@ -1501,6 +1568,7 @@ static void _transport_disconnected(struct bt_conn *conn, uint8_t err)
 
     /* Start the retry window after callback cleanup, just before host resume. */
     advertising_name_disconnected();
+    adv_profile_disconnected();
 }
 
 static bool _le_param_req(struct bt_conn *conn, struct bt_le_conn_param *param)
@@ -2115,7 +2183,15 @@ void pusher(void)
     omi_wdog_supervisor_register(OMI_WDOG_SUBSYS_PUSHER, 20000U);
     while (!atomic_get(&pusher_stop_flag)) {
         omi_wdog_supervisor_beat(OMI_WDOG_SUBSYS_PUSHER);
-        k_sem_take(&tx_queue_sem, K_MSEC(200));
+        /* Every producer gives tx_queue_sem. The short poll only serves the idle
+         * flush of a partly filled record; otherwise just keep the watchdog fed. */
+        k_timeout_t idle_wait = K_MSEC(5000);
+#ifdef CONFIG_OMI_ENABLE_OFFLINE_STORAGE
+        if (live_pack_ready && live_pack.offset > 0U) {
+            idle_wait = K_MSEC(200);
+        }
+#endif
+        k_sem_take(&tx_queue_sem, idle_wait);
         omi_wdog_supervisor_beat(OMI_WDOG_SUBSYS_PUSHER);
         if (atomic_get(&pusher_stop_flag)) {
             break;
@@ -2250,6 +2326,7 @@ int transport_off()
 #endif
     (void) k_work_cancel_delayable(&mtu_recheck_work);
     (void) k_work_cancel_delayable(&adv_name_update_work);
+    adv_profile_stop();
 
     // Stop pusher thread when transport is turned off
     atomic_set(&pusher_stop_flag, 1);
@@ -2453,6 +2530,7 @@ int transport_start()
 
     // Start advertising
     k_work_init_delayable(&adv_name_update_work, adv_name_update_work_handler);
+    k_work_init_delayable(&adv_profile_work, adv_profile_work_handler);
     bt_gatt_service_register(&audio_service);
     bt_gatt_service_register(&settings_service);
     bt_gatt_service_register(&features_service);
@@ -2477,6 +2555,7 @@ int transport_start()
             (void) omi_link_tx_fsm_on_adv_started(&link_tx_fsm);
             k_spin_unlock(&link_tx_lock, key);
         }
+        adv_profile_start();
         LOG_INF("Advertising successfully started");
     }
 

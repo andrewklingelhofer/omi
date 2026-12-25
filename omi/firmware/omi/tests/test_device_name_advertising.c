@@ -42,7 +42,20 @@ static unsigned warnings;
 // clang-format off: local and CI versions disagree on a brace in a macro body.
 #define BT_DATA(type, pointer, length) {type, length, (const uint8_t *) (pointer)}
 // clang-format on
-#define BT_LE_ADV_CONN NULL
+struct bt_le_adv_param {
+    unsigned options, min, max;
+};
+#define BT_LE_ADV_OPT_CONNECTABLE 1
+#define BT_LE_ADV_PARAM(o, a, b, p) (&(const struct bt_le_adv_param){o, a, b})
+#define BT_LE_ADV_CONN BT_LE_ADV_PARAM(BT_LE_ADV_OPT_CONNECTABLE, 0xa0, 0xf0, NULL)
+#define CONFIG_OMI_ADV_FAST_WINDOW_S 60
+#define CONFIG_OMI_ADV_SLOW_INTERVAL_MS 417
+typedef int atomic_t;
+#define ATOMIC_INIT(x) (x)
+#define atomic_get(p) (*(p))
+#define atomic_set(p, v) (*(p) = (v))
+#define atomic_clear(p) (*(p) = 0)
+static void *current_connection;
 struct bt_data {
     uint8_t type;
     size_t data_len;
@@ -56,6 +69,7 @@ struct k_work_delayable {
     struct k_work work;
 };
 #define K_NO_WAIT 0
+#define K_SECONDS(s) ((s) * 1000)
 #define K_MSEC(ms) (ms)
 struct k_spinlock {
     bool held;
@@ -87,9 +101,20 @@ static int k_work_submit(struct k_work *work)
     ++submissions;
     return 1;
 }
+static struct k_work_delayable adv_profile_work;
+static int profile_delay = -1; /* -1: not scheduled */
+static int k_work_cancel_delayable(struct k_work_delayable *work)
+{
+    assert(work == &adv_profile_work);
+    profile_delay = -1;
+    return 0;
+}
 static int k_work_reschedule(struct k_work_delayable *work, int delay)
 {
-    (void) work;
+    if (work == &adv_profile_work) {
+        profile_delay = delay;
+        return 1;
+    }
     scheduled = true;
     scheduled_delay = delay;
     ++submissions;
@@ -97,13 +122,17 @@ static int k_work_reschedule(struct k_work_delayable *work, int delay)
 }
 static int bt_set_name(const char *name);
 static int bt_le_adv_update_data(const struct bt_data *, size_t, const struct bt_data *, size_t);
-static int bt_le_adv_start(const void *, const struct bt_data *, size_t, const struct bt_data *, size_t);
+static int bt_le_adv_stop(void);
+static int
+bt_le_adv_start(const struct bt_le_adv_param *, const struct bt_data *, size_t, const struct bt_data *, size_t);
 #include "advertising.inc"
 static const char *expected;
 static const char *interleave;
 static bool in_set_name;
 static bool advertising_enabled = true;
 static bool bluetooth_rx;
+static bool adv_running;
+static unsigned adv_interval;
 static char applied_name[MAX_DEVICE_NAME_LEN];
 
 static int bt_set_name(const char *name)
@@ -141,11 +170,81 @@ static int bt_le_adv_update_data(const struct bt_data *ad, size_t ad_len, const 
     return 0;
 }
 
-static int
-bt_le_adv_start(const void *params, const struct bt_data *ad, size_t ad_len, const struct bt_data *sd, size_t sd_len)
+static int bt_le_adv_start(const struct bt_le_adv_param *params,
+                           const struct bt_data *ad,
+                           size_t ad_len,
+                           const struct bt_data *sd,
+                           size_t sd_len)
 {
-    (void) params;
-    return bt_le_adv_update_data(ad, ad_len, sd, sd_len);
+    int err = bt_le_adv_update_data(ad, ad_len, sd, sd_len);
+    if (!err) {
+        adv_running = true;
+        adv_interval = params->max;
+    }
+    return err;
+}
+
+static int bt_le_adv_stop(void)
+{
+    assert(lock_depth == 0 && !bluetooth_rx);
+    adv_running = false;
+    return 0;
+}
+
+static void run_profile(void)
+{
+    assert(profile_delay >= 0);
+    profile_delay = -1;
+    adv_profile_work_handler(NULL);
+}
+
+static void test_advertising_profile(void)
+{
+    enum { FAST = 0xf0, SLOW = 667 }; /* 0.625 ms units: 150 ms, 417 ms */
+
+    /* Boot: fast for the window, then slow with nothing left scheduled. */
+    advertising_enabled = true;
+    assert(apply_advertising_name(true) == 0 && adv_interval == FAST);
+    adv_profile_start();
+    assert(profile_delay == 60000);
+    run_profile();
+    assert(adv_running && adv_interval == SLOW && profile_delay == -1);
+
+    /* A phone holds the link: a pending switch leaves the radio alone. */
+    adv_profile_start();
+    current_connection = &adv_running;
+    adv_running = false;
+    run_profile();
+    assert(!adv_running && profile_delay == -1);
+
+    /* Disconnect: fast again shortly after, then slow after the window. */
+    current_connection = NULL;
+    adv_profile_disconnected();
+    assert(profile_delay == 300);
+    run_profile();
+    assert(adv_running && adv_interval == FAST && profile_delay == 60000);
+    run_profile();
+    assert(adv_running && adv_interval == SLOW && profile_delay == -1);
+
+    /* A stopped advertiser is retried for as long as it takes. */
+    adv_profile_disconnected();
+    advertising_enabled = false;
+    for (unsigned i = 0; i < 100; ++i) {
+        run_profile();
+        assert(!adv_running && profile_delay == 500);
+    }
+    advertising_enabled = true;
+    run_profile();
+    assert(adv_running && adv_interval == FAST && profile_delay == 60000);
+
+    /* Power-off: neither the queued nor an already running switch restarts it. */
+    adv_profile_stop();
+    assert(profile_delay == -1);
+    adv_running = false;
+    adv_profile_work_handler(NULL);
+    adv_profile_disconnected();
+    assert(!adv_running && profile_delay == -1);
+    puts("advertising slows after its window, recovers from failures and stays off after power-off");
 }
 
 static void run_work(void)
@@ -243,4 +342,5 @@ int main(void)
     advertising_enabled = true;
     assert(apply_advertising_name(true) == 0); /* The boot path uses the saved name. */
     assert(strcmp(applied_name, expected) == 0);
+    test_advertising_profile();
 }

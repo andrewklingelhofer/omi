@@ -372,6 +372,10 @@ int mic_start(void)
     LOG_INF("SIM: Microphone started (stub; no PCM generated)");
     return 0;
 }
+bool mic_in_aad_sleep(void)
+{
+    return false;
+}
 void mic_off(void)
 {
     printk("SIM: mic_off\n");

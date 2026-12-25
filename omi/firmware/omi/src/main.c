@@ -41,6 +41,7 @@ LOG_MODULE_REGISTER(main, CONFIG_LOG_DEFAULT_LEVEL);
 #define BATTERY_FULL_THRESHOLD_PERCENT 98 // 98%
 extern uint8_t battery_percentage;
 #endif
+#define LED_DOZE_FLASH_MS 50
 bool is_connected = false;
 bool is_off = false;
 bool blink_toggle = false;
@@ -64,6 +65,11 @@ static void mic_handler(int16_t *buffer, uint32_t frame)
     // Track total bytes processed (each sample is 2 bytes)
     monitor_inc_mic_buffer();
 #endif
+
+    /* The transport drops muted audio anyway (issue #5054): don't encode it. */
+    if (!capture_mute_should_capture()) {
+        return;
+    }
 
     // Hardware AAD (T5838) is handled inside mic.c; the mic callback only
     // forwards audio to the codec here.
@@ -100,6 +106,8 @@ void set_led_state()
     bool green = false;
     bool blue = false;
     bool red = false;
+    bool flash = false;
+    static uint32_t doze_ticks;
 
     if (charging_light) {
 #ifdef CONFIG_OMI_ENABLE_BATTERY
@@ -117,11 +125,26 @@ void set_led_state()
     } else {
         blue = is_connected;
         red = !is_connected;
+        /* A lit LED keeps the PWM and its high-frequency clock running. While the
+         * microphone sleeps, show the state as a short flash instead. Steady
+         * light returns within a second of the microphone waking. */
+        if (CONFIG_OMI_LED_DOZE_PERIOD_S > 0 && mic_in_aad_sleep()) {
+            flash = (doze_ticks++ % MAX(CONFIG_OMI_LED_DOZE_PERIOD_S, 1)) == 0;
+            blue = blue && flash;
+            red = red && flash;
+        } else {
+            doze_ticks = 0;
+        }
     }
 
     set_led_green(green);
     set_led_blue(blue);
     set_led_red(red);
+    if (flash) {
+        k_msleep(LED_DOZE_FLASH_MS);
+        set_led_blue(false);
+        set_led_red(false);
+    }
 }
 
 static int suspend_unused_modules(void)

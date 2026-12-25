@@ -26,7 +26,10 @@ python3 - "$here/../../src/lib/core/button.c" "$out/shutdown.inc" <<'PYTHON'
 import sys
 from pathlib import Path
 source = Path(sys.argv[1]).read_text()
-Path(sys.argv[2]).write_text(source[source.index("static atomic_t shutting_down;"):source.index("void force_button_state(")])
+flag = "static atomic_t shutting_down;\n"
+assert source.count(flag) == 1
+block = source[source.index("static atomic_t critical_shutdown;"):source.index("void force_button_state(")]
+Path(sys.argv[2]).write_text(flag + block)
 PYTHON
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I"$out" "$here/test_shutdown.c" -o "$out/shutdown"
 "$out/shutdown"

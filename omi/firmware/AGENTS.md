@@ -19,4 +19,5 @@ Details: [scripts/ci/README.md](scripts/ci/README.md), [docs/cv1-release-safety.
 - GATT & mute (`19B10015`, NVS `muted`, bit 10): [docs/gatt-map.md](docs/gatt-map.md)
 - MCUboot, anti-rollback & SWD: [docs/cv1-bootloader.md](docs/cv1-bootloader.md)
 - Safe mode, sim & fault injection: [docs/safe-mode.md](docs/safe-mode.md)
+- Power use, clock holders & measuring: [docs/power.md](docs/power.md)
 - Formatting: `clang-format -i <files>` (pre-commit hook)
